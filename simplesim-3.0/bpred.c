@@ -208,6 +208,10 @@ bpred_create(enum bpred_class class,	/* type of predictor to create */
 		pred->tpht.tpht_data[i].next_targ_number = 0;
 	}
 
+	/* adaptive-ahead instrumentation defaults */
+	pred->ahead_last_window = AHEAD_WIN_MED;
+	pred->ahead_last_conf = AHEAD_CONF_MED;
+
   case BPredComb:
   case BPred2Level:
   case BPred2bit:
@@ -579,6 +583,31 @@ bpred_reg_stats(struct bpred_t *pred,	/* branch predictor instance */
 		   "RAS prediction rate (i.e., RAS hits/used RAS)",
 		   buf1, "%9.4f");
   /*(AHEAD) Add information here to cover changes with BHTP?*/
+
+  //(adaptive-ahead) Add stats for confidence levels and window sizes
+  sprintf(buf, "%s.ahead_conf_low", name);
+	stat_reg_counter(sdb, buf, "low-confidence AHEAD lookups",
+					&pred->ahead_conf_low, 0, NULL);
+
+	sprintf(buf, "%s.ahead_conf_med", name);
+	stat_reg_counter(sdb, buf, "medium-confidence AHEAD lookups",
+					&pred->ahead_conf_med, 0, NULL);
+
+	sprintf(buf, "%s.ahead_conf_high", name);
+	stat_reg_counter(sdb, buf, "high-confidence AHEAD lookups",
+					&pred->ahead_conf_high, 0, NULL);
+	
+	sprintf(buf, "%s.ahead_window_sum", name);
+	stat_reg_counter(sdb, buf, "sum of chosen AHEAD windows",
+					&pred->ahead_window_sum, 0, NULL);
+
+	sprintf(buf, "%s.ahead_window_samples", name);
+	stat_reg_counter(sdb, buf, "number of AHEAD window samples",
+					&pred->ahead_window_samples, 0, NULL);
+
+	sprintf(buf, "%s.ahead_avg_window", name);
+	sprintf(buf1, "%s.ahead_window_sum / %s.ahead_window_samples", name, name);
+	stat_reg_formula(sdb, buf, "average chosen AHEAD window", buf1, "%9.4f");
 }
 
 void
@@ -599,6 +628,24 @@ bpred_after_priming(struct bpred_t *bpred)
   bpred->retstack_pops = 0;
   bpred->retstack_pushes = 0;
   bpred->ras_hits = 0;
+  bpred->ahead_conf_low = 0;
+	bpred->ahead_conf_med = 0;
+	bpred->ahead_conf_high = 0;
+
+	bpred->ahead_win2_uses = 0;
+	bpred->ahead_win4_uses = 0;
+	bpred->ahead_win8_uses = 0;
+
+	bpred->ahead_win2_hits = 0;
+	bpred->ahead_win4_hits = 0;
+	bpred->ahead_win8_hits = 0;
+
+	bpred->ahead_win2_misses = 0;
+	bpred->ahead_win4_misses = 0;
+	bpred->ahead_win8_misses = 0;
+
+	bpred->ahead_window_sum = 0;
+	bpred->ahead_window_samples = 0;
 }
 
 #define BIMOD_HASH(PRED, ADDR)						\
@@ -947,6 +994,40 @@ maximum_likelihood(struct bpred_t *pred, struct sbpb_ent_t *entry)
 	return candidate->address;
 }
 
+// Adaptive-Ahead) Subroutine to get the counter value for a given branch address
+static unsigned int
+ahead_get_counter(struct bpred_t *pred, md_addr_t baddr)
+{
+  char *p = bpred_dir_lookup(pred->dirpred.twolev, baddr);
+  if (!p)
+    return 1; /* weak default */
+  return (unsigned int)(*p & 0x3);
+}
+
+// (Adaptive-Ahead) Subroutine to get the window size for a given confidence bucket
+static unsigned int
+ahead_window_from_bucket(unsigned int bucket)
+{
+  switch (bucket) {
+    case AHEAD_CONF_LOW:  return AHEAD_WIN_LOW;
+    case AHEAD_CONF_MED:  return AHEAD_WIN_MED;
+    case AHEAD_CONF_HIGH: return AHEAD_WIN_HIGH;
+    default:              return AHEAD_WIN_MED;
+  }
+}
+
+// (Adaptive-Ahead) Subroutine to get the confidence bucket for a given counter value
+static unsigned int
+ahead_conf_bucket(unsigned int ctr)
+{
+  if (ctr == 0 || ctr == 3)
+    return AHEAD_CONF_HIGH;
+  else if (ctr == 1)
+    return AHEAD_CONF_LOW;
+  else
+    return AHEAD_CONF_MED;
+}
+
 /* probe a predictor for a next fetch address, the predictor is probed
    with branch address BADDR, the branch target is BTARGET (used for
    static predictors), and OP is the instruction opcode (used to simulate
@@ -981,12 +1062,42 @@ bpred_lookup(struct bpred_t *pred,	/* branch predictor instance */
   dir_update_ptr->pdir1 = NULL;
   dir_update_ptr->pdir2 = NULL;
   dir_update_ptr->pmeta = NULL;
+  
+  //Adaptive-Ahead) initialize the fields for adaptive-ahead prediction
+  dir_update_ptr->ahead_window_used = 0;
+  dir_update_ptr->ahead_conf_used = 0;
   /* Except for jumps, get a pointer to direction-prediction bits */
 
 	md_addr_t calculated_target = 0;
   switch (pred->class) {
 		case BPredAhead:
 			{
+				// (Adaptive-Ahead) get confidence bucket and window size for this branch
+				unsigned int conf_ctr = ahead_get_counter(pred, baddr);
+				unsigned int conf_bucket = ahead_conf_bucket(conf_ctr);
+				unsigned int chosen_window = ahead_window_from_bucket(conf_bucket);
+
+				dir_update_ptr->pdir1 = bpred_dir_lookup(pred->dirpred.twolev, baddr);
+				dir_update_ptr->ahead_conf_used = conf_bucket;
+				dir_update_ptr->ahead_window_used = chosen_window;
+
+				pred->ahead_last_conf = conf_bucket;
+				pred->ahead_last_window = chosen_window;
+
+				pred->ahead_window_sum += chosen_window;
+				pred->ahead_window_samples++;
+
+				switch (conf_bucket) {
+				case AHEAD_CONF_LOW:  pred->ahead_conf_low++; break;
+				case AHEAD_CONF_MED:  pred->ahead_conf_med++; break;
+				case AHEAD_CONF_HIGH: pred->ahead_conf_high++; break;
+				}
+
+				switch (chosen_window) {
+				case 2: pred->ahead_win2_uses++; break;
+				case 4: pred->ahead_win4_uses++; break;
+				case 8: pred->ahead_win8_uses++; break;
+				}
 				// if the branch is in SBPB then
 				struct sbpb_ent_t *entry = sbpb_search(pred, baddr);
 				if (entry)
@@ -1292,6 +1403,37 @@ bpred_update(struct bpred_t *pred,	/* branch predictor instance */
     pred->dir_hits++;
   else
     pred->misses++;
+
+	// (Adaptive-Ahead) Update the stats for ahead predictor
+  	if (pred->class == BPredAhead)
+	{
+		switch (dir_update_ptr->ahead_window_used)
+		{
+			case 2:
+				if (correct)
+					pred->ahead_win2_hits++;
+				else
+					pred->ahead_win2_misses++;
+				break;
+
+			case 4:
+				if (correct)
+					pred->ahead_win4_hits++;
+				else
+					pred->ahead_win4_misses++;
+				break;
+
+			case 8:
+				if (correct)
+					pred->ahead_win8_hits++;
+				else
+					pred->ahead_win8_misses++;
+				break;
+
+			default:
+				break;
+		}
+	}
 
   if (dir_update_ptr->dir.ras)
     {

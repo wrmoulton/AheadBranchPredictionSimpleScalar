@@ -1,0 +1,13 @@
+# Ignore everything
+*
+
+# Allow directories
+!*/
+
+
+# Allow specific files
+!bpred.c
+!bpred.h
+
+# Keep gitignore
+!.gitignore

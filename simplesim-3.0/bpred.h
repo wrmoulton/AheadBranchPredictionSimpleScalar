@@ -68,6 +68,14 @@
 //BHTP "Too Many Branches"
 #define BHTP_TOO_MANY 64
 
+//Adaptive-Ahead Window Size and Confidence Thresholds constants
+#define AHEAD_WIN_LOW  2
+#define AHEAD_WIN_MED  4
+#define AHEAD_WIN_HIGH 8
+#define AHEAD_CONF_LOW  0
+#define AHEAD_CONF_MED  1
+#define AHEAD_CONF_HIGH 2
+
 #include <stdio.h>
 
 #include "host.h"
@@ -269,6 +277,30 @@ struct bpred_t {
   counter_t retstack_pops;	/* number of times a value was popped */
   counter_t retstack_pushes;	/* number of times a value was pushed */
   counter_t ras_hits;		/* num correct return-address predictions */
+
+  /* adaptive-ahead instrumentation stats */
+  counter_t ahead_conf_low;
+  counter_t ahead_conf_med;
+  counter_t ahead_conf_high;
+
+  counter_t ahead_win2_uses;
+  counter_t ahead_win4_uses;
+  counter_t ahead_win8_uses;
+
+  counter_t ahead_win2_hits;
+  counter_t ahead_win4_hits;
+  counter_t ahead_win8_hits;
+
+  counter_t ahead_win2_misses;
+  counter_t ahead_win4_misses;
+  counter_t ahead_win8_misses;
+
+  counter_t ahead_window_sum;
+  counter_t ahead_window_samples;
+
+  /* last chosen shadow window for current lookup */
+  unsigned int ahead_last_window;
+  unsigned int ahead_last_conf;
 };
 
 /* branch predictor update information */
@@ -282,6 +314,10 @@ struct bpred_update_t {
     unsigned int twolev : 1;    /* 2-level predictor */
     unsigned int meta   : 1;    /* meta predictor (0..bimod / 1..2lev) */
   } dir;
+
+  /* (Adaptive-Ahead) instrumentation for this lookup */
+  unsigned int ahead_window_used;
+  unsigned int ahead_conf_used;
 };
 
 /* create a branch predictor */
